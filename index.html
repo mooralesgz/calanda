@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Calanda 3D</title>
+<script src="https://cesium.com/downloads/cesiumjs/releases/1.123/Build/Cesium/Cesium.js"></script>
+<link href="https://cesium.com/downloads/cesiumjs/releases/1.123/Build/Cesium/Widgets/widgets.css" rel="stylesheet">
+<style>
+html,body,#c{width:100%;height:100%;margin:0;overflow:hidden;touch-action:none;background:#0b0f17;-webkit-user-select:none;user-select:none;font-family:system-ui,sans-serif}
+#hud{position:fixed;top:calc(10px + env(safe-area-inset-top));left:10px;right:10px;z-index:10;display:flex;gap:8px;flex-wrap:wrap}
+button{background:#0f172ad9;color:#fff;border:1px solid #fff3;border-radius:10px;padding:8px 12px;font-size:13px}
+#msg{position:fixed;left:16px;right:16px;top:45%;z-index:11;text-align:center;color:#fff;text-shadow:0 1px 4px #000}
+#joy{position:fixed;left:18px;bottom:calc(60px + env(safe-area-inset-bottom));width:120px;height:120px;z-index:10;border-radius:50%;background:#ffffff14;border:1px solid #fff4;display:flex;align-items:center;justify-content:center;touch-action:none}
+#knob{width:46px;height:46px;border-radius:50%;background:#fff7;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="hud">
+  <button data-v="plaza">Plaza de España</button><button data-v="suelo">Ras de suelo</button><button data-v="aire">Vista aérea</button>
+  <button id="quality">Calidad: media</button><button id="key">Cambiar clave</button>
+</div>
+<div id="msg">Cargando…</div>
+<div id="c"></div>
+<div id="joy"><div id="knob"></div></div>
+<script>
+const msg = document.getElementById('msg');
+const PLAZA = { lon: -0.23101, lat: 40.93922 };
+// La clave no va en el archivo: se pide una vez y se guarda solo en este navegador
+let KEY = localStorage.getItem('gmaps-key');
+const askKey = () => { const k = prompt('Pega tu clave de Map Tiles API', KEY || ''); if (k) { localStorage.setItem('gmaps-key', k.trim()); location.reload(); } };
+document.getElementById('key').onclick = askKey;
+
+// Memoria: lo que más pesa en iPhone es la caché de teselas
+const QUALITY = [
+  { name: 'baja',  sse: 40, cache: 96,  extra: 32, scale: 0.8 },
+  { name: 'media', sse: 24, cache: 160, extra: 64, scale: 1.0 },
+  { name: 'alta',  sse: 16, cache: 256, extra: 96, scale: 1.25 },
+];
+let level = Number(localStorage.getItem('quality') ?? 1);
+
+async function start() {
+  if (!KEY) { msg.textContent = 'Pulsa "Cambiar clave" para empezar'; return; }
+  const viewer = new Cesium.Viewer('c', {
+    globe: false, baseLayer: false, baseLayerPicker: false, geocoder: false, homeButton: false, sceneModePicker: false,
+    navigationHelpButton: false, animation: false, timeline: false, fullscreenButton: false, infoBox: false, selectionIndicator: false,
+    requestRenderMode: true, msaaSamples: 1,
+  });
+  const scene = viewer.scene;
+  scene.screenSpaceCameraController.enableInputs = false;
+  viewer.camera.frustum.far = 6000;
+  scene.canvas.addEventListener('webglcontextlost', () => {
+    localStorage.setItem('quality', 0);
+    msg.textContent = 'Safari se quedó sin memoria. Recarga: arrancará en calidad baja.';
+  });
+
+  const tileset = await Cesium.Cesium3DTileset.fromUrl('https://tile.googleapis.com/v1/3dtiles/root.json?key=' + encodeURIComponent(KEY), {
+    showCreditsOnScreen: true,   // atribución obligatoria de Google
+    dynamicScreenSpaceError: true,
+    preloadFlightDestinations: false,
+  });
+  scene.primitives.add(tileset);
+
+  const applyQuality = () => {
+    const q = QUALITY[level];
+    tileset.maximumScreenSpaceError = q.sse;
+    tileset.cacheBytes = q.cache * 1024 * 1024;
+    tileset.maximumCacheOverflowBytes = q.extra * 1024 * 1024;
+    viewer.resolutionScale = q.scale;
+    document.getElementById('quality').textContent = 'Calidad: ' + q.name;
+    scene.requestRender();
+  };
+  document.getElementById('quality').onclick = () => { level = (level + 1) % 3; localStorage.setItem('quality', level); applyQuality(); };
+  applyQuality();
+
+  let lon = PLAZA.lon, lat = PLAZA.lat, heading = Cesium.Math.toRadians(180), pitch = 0, above = 1.8;
+  let ground = 515; // altura aproximada sobre el elipsoide; se mide al cargar
+  const apply = () => {
+    viewer.camera.setView({ destination: Cesium.Cartesian3.fromDegrees(lon, lat, ground + above), orientation: { heading, pitch, roll: 0 } });
+    scene.requestRender();
+  };
+  const views = { plaza: [40, -35], suelo: [1.8, 0], aire: [320, -55] };
+  document.querySelectorAll('[data-v]').forEach((b) => b.onclick = () => {
+    lon = PLAZA.lon; lat = PLAZA.lat; [above] = views[b.dataset.v]; pitch = Cesium.Math.toRadians(views[b.dataset.v][1]); apply();
+  });
+  above = 320; pitch = Cesium.Math.toRadians(-55); apply();
+  msg.textContent = 'Midiendo el suelo…';
+  try {
+    const [p] = await scene.sampleHeightMostDetailed([Cesium.Cartographic.fromDegrees(PLAZA.lon, PLAZA.lat)]);
+    if (p && p.height !== undefined) ground = p.height;
+  } catch (e) { console.warn(e); }
+  apply();
+  msg.textContent = '';
+
+  // Mirar: arrastrar por la pantalla
+  let look = null;
+  scene.canvas.addEventListener('pointerdown', (e) => { look = { id: e.pointerId, x: e.clientX, y: e.clientY }; });
+  scene.canvas.addEventListener('pointermove', (e) => {
+    if (!look || e.pointerId !== look.id) return;
+    heading += (e.clientX - look.x) * 0.005;
+    pitch = Cesium.Math.clamp(pitch + (e.clientY - look.y) * 0.004, -1.4, 0.6);
+    look.x = e.clientX; look.y = e.clientY; apply();
+  });
+  const endLook = () => { look = null; };
+  scene.canvas.addEventListener('pointerup', endLook); scene.canvas.addEventListener('pointercancel', endLook);
+
+  // Moverse: joystick
+  const joy = document.getElementById('joy'), knob = document.getElementById('knob');
+  let joyId = null, mx = 0, my = 0;
+  const move = (e) => {
+    const r = joy.getBoundingClientRect();
+    mx = Cesium.Math.clamp((e.clientX - r.left - r.width / 2) / 45, -1, 1);
+    my = Cesium.Math.clamp(-(e.clientY - r.top - r.height / 2) / 45, -1, 1);
+    knob.style.transform = `translate(${mx * 36}px,${-my * 36}px)`;
+  };
+  joy.addEventListener('pointerdown', (e) => { joyId = e.pointerId; joy.setPointerCapture(joyId); move(e); });
+  joy.addEventListener('pointermove', (e) => { if (e.pointerId === joyId) move(e); });
+  const stop = () => { joyId = null; mx = my = 0; knob.style.transform = ''; };
+  joy.addEventListener('pointerup', stop); joy.addEventListener('pointercancel', stop);
+
+  let last = performance.now(), sinceGround = 0;
+  viewer.clock.onTick.addEventListener(() => {
+    const now = performance.now(), dt = Math.min(0.05, (now - last) / 1000); last = now;
+    if (!mx && !my) return;
+    const speed = Math.max(5, above * 0.6) * dt, c = Math.cos(heading), s = Math.sin(heading);
+    lat += ((my * c - mx * s) * speed) / 110540;
+    lon += ((my * s + mx * c) * speed) / (111320 * Math.cos(Cesium.Math.toRadians(lat)));
+    // A pie, seguir la pendiente (sin subirse a los tejados)
+    if (above < 3 && scene.sampleHeightSupported && (sinceGround += dt) > 0.3) {
+      sinceGround = 0;
+      const h = scene.sampleHeight(Cesium.Cartographic.fromDegrees(lon, lat));
+      if (h !== undefined && Math.abs(h - ground) < 2) ground = h;
+    }
+    apply();
+  });
+}
+start().catch((e) => {
+  console.error(e);
+  msg.textContent = 'No se cargaron los 3D Tiles. Con facturación en España (EEE), Google suele responder 403. Detalle: ' + (e.statusCode || e.message || e);
+});
+</script>
+</body>
+</html>
